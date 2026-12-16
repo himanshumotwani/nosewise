@@ -2,6 +2,7 @@
    Everything runs in the visitor's browser. */
 
 const INTENSITY_LEVEL = { light: 0, noticeable: 1, bold: 2 };
+const TIER_LEVEL = { affordable: 0, mid: 1, premium: 2 };
 
 // Note matching: normalize so "Oak Moss" == "Oakmoss", "Lily-of-the-Valley"
 // == "Lily of the Valley", "Cedarwood" == "Cedar", "Tonka Bean" == "Tonka".
@@ -255,11 +256,19 @@ function scorePerfume(p, a) {
 }
 
 function getResults(a) {
-  // Hard filters: who (him/her include unisex; unisex means unisex only) + budget.
-  let pool = PERFUMES.filter((p) => {
-    const whoOk = a.who === "unisex" ? p.who === "unisex" : (p.who === a.who || p.who === "unisex");
-    return whoOk && p.tier === a.tier;
-  });
+  // Who is a hard filter (him/her include unisex; unisex means unisex only).
+  const whoPool = PERFUMES.filter((p) =>
+    a.who === "unisex" ? p.who === "unisex" : (p.who === a.who || p.who === "unisex"));
+  // Budget tier is a hard filter only when the exact-tier pool is big enough
+  // to rank. In thin pools (unisex + mid has just 3 picks) the top 3 would be
+  // predetermined and the other answers could only reorder them, so widen to
+  // the neighbouring tier and let a strong tier bonus in scoring (below)
+  // keep the budget respected instead.
+  const exactPool = whoPool.filter((p) => p.tier === a.tier);
+  const tierWidened = exactPool.length < 8;
+  let pool = tierWidened
+    ? whoPool.filter((p) => Math.abs(TIER_LEVEL[p.tier] - TIER_LEVEL[a.tier]) <= 1)
+    : exactPool;
   // Don't recommend back the exact perfume the user already loves — the
   // point of the quiz is discovery, and its family still boosts similar picks.
   if (a.refLike === "like" && a.refPerfumeId && pool.length > 1) {
@@ -285,14 +294,21 @@ function getResults(a) {
   ({ pool, relaxed: notesRelaxed } = applyNoteExclusion(pool));
   if (pool.length < 3) {
     // Fall back gracefully instead of showing an empty page.
-    pool = PERFUMES.filter((p) => {
-      const whoOk = a.who === "unisex" ? p.who === "unisex" : (p.who === a.who || p.who === "unisex");
-      return whoOk;
-    });
+    pool = whoPool;
     dislikeApplied = false;
     ({ pool, relaxed: notesRelaxed } = applyNoteExclusion(pool));
   }
-  const scored = pool.map((p) => ({ p, ...scorePerfume(p, a) }));
+  const scored = pool.map((p) => {
+    const tierSteps = TIER_LEVEL[p.tier] - TIER_LEVEL[a.tier];
+    const entry = { p, ...scorePerfume(p, a), tierSteps };
+    // Tier bonus: exact tier +5, neighbouring tier 0, two tiers away -5
+    // (only reachable via the small-pool fallback above). A neighbouring
+    // pick must match scent, occasion and intensity to outrank an exact-tier
+    // pick that matches nothing, and can never outrank one that matches the
+    // scent family — so budget is respected, but answers still matter.
+    entry.score += 5 - 5 * Math.abs(tierSteps);
+    return entry;
+  });
   scored.sort((x, y) => {
     if (y.score !== x.score) return y.score - x.score;
     const dx = Math.abs(INTENSITY_LEVEL[x.p.intensity] - INTENSITY_LEVEL[a.intensity]);
@@ -300,7 +316,7 @@ function getResults(a) {
     if (dx !== dy) return dx - dy;
     return x.p.name.localeCompare(y.p.name);
   });
-  return { top: scored.slice(0, 3), dislikeApplied, notesRelaxed };
+  return { top: scored.slice(0, 3), dislikeApplied, notesRelaxed, tierWidened };
 }
 
 function whyLines(entry, a) {
@@ -319,7 +335,13 @@ function whyLines(entry, a) {
   }
   if (p.occasion === a.occasion) lines.push(`Tagged for ${OCCASION_LABELS[p.occasion].toLowerCase()}`);
   if (p.intensity === a.intensity) lines.push(`${INTENSITY_LABELS[p.intensity]}, as you asked`);
-  lines.push(`In your ${TIER_LABELS[p.tier].toLowerCase()} tier`);
+  if (entry.tierSteps) {
+    const steps = Math.abs(entry.tierSteps) === 1 ? "One tier" : "Two tiers";
+    const dir = entry.tierSteps > 0 ? "above" : "below";
+    lines.push(`${steps} ${dir} your ${TIER_LABELS[a.tier].toLowerCase()} budget — included because it matches you better`);
+  } else {
+    lines.push(`In your ${TIER_LABELS[p.tier].toLowerCase()} tier`);
+  }
   return lines;
 }
 
@@ -597,7 +619,7 @@ if (typeof document !== "undefined") {
   }
 
   function finishQuiz() {
-    const { top, dislikeApplied, notesRelaxed } = getResults(answers);
+    const { top, dislikeApplied, notesRelaxed, tierWidened } = getResults(answers);
     const box = $("#results-list");
     box.innerHTML = "";
     top.forEach((entry, i) => {
@@ -617,6 +639,12 @@ if (typeof document !== "undefined") {
       `;
       box.appendChild(card);
     });
+    if (tierWidened && top.some((entry) => entry.tierSteps)) {
+      const note = document.createElement("p");
+      note.className = "tradeoff";
+      note.textContent = "Your budget tier has only a few picks in the catalog, so neighbouring tiers were included where they matched better — each card says so.";
+      box.prepend(note);
+    }
     if (notesRelaxed && answers.dislikedNotes.length) {
       const note = document.createElement("p");
       note.className = "tradeoff";
